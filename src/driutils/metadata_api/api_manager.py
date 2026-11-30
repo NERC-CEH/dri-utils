@@ -67,15 +67,13 @@ class MetadataAPIManager:
     ) -> dict[str, Any]:
         """Make a paginated call to the metadata API.
 
-        Due to some metadata API calls not supporting pagination, an initial API call is made first. The response from
-        this then provides the information required to determine if further paginated API calls are required.
+        Every request is sent with `_limit=page_size` and a stable sort order (`_sort=@id`, unless the caller supplies
+        their own `_sort`). Without an explicit sort the API applies a plain LIMIT/OFFSET to an unordered query, and the
+        production API has been seen to return identical requests in different orders. Pages from different requests
+        then overlap, duplicating some items and silently dropping others.
 
-        If the response indicates no pagination support by the absence of a 'limit' field in the response 'meta' data
-        then the initial response is returned directly.
-
-        Similarly, if the response indicates that pagination is supported but fewer items are present in the response
-        than the provided limit (e.g. the limit is 25 but the response only contains 3 items), then the initial response
-        will be returned directly.
+        Pagination continues while the response 'meta' contains a 'limit' and the page is full. The offset is advanced
+        by the number of items actually returned.
 
         Args:
             url: URL to request data from
@@ -85,38 +83,47 @@ class MetadataAPIManager:
         Returns:
             The JSON response from the API. This will be the combined response if pagination is required.
         """
-        # Make the initial API response to determine if further paginated API calls are required.
-        initial_response = self.make_api_call(url=url, params=params)
-        meta = initial_response.get("meta", {})
-        items = list(initial_response.get("items", []))
-
-        if "limit" not in meta or len(items) < meta.get("limit", 0):
-            return initial_response
-
-        # Prepare for pagination
-        # Ensure params exists. Note that this isn't located at the top of the function as some API calls change their
-        # behaviour if any params are provided, even if it's an empty dictionary
-        if params is None:
-            params = {}
+        params = params if isinstance(params, dict) else list(params or [])
+        if not self._has_param(params, "_sort"):
+            params = self._update_params(params, "_sort", "@id")
         params = self._update_params(params, "_limit", page_size)
-        offset = len(items)
 
+        first_page = self.make_api_call(url=url, params=params)
+        meta = first_page.get("meta", {})
+        page_items = first_page.get("items", [])
+        if not self._is_full_page(first_page):
+            return first_page
+
+        items = list(page_items)
         while True:
-            params = self._update_params(params, "_offset", offset)
+            params = self._update_params(params, "_offset", len(items))
             next_page = self.make_api_call(url=url, params=params)
-            new_items = next_page.get("items", [])
-            if not new_items:
+            page_items = next_page.get("items", [])
+            items.extend(page_items)
+            if not page_items or not self._is_full_page(next_page):
                 break
-            items.extend(new_items)
-            offset += page_size
 
         return {"meta": meta, "items": items}
 
     @staticmethod
-    def _update_params(params: dict | list[tuple], param_key: str, param_value: str | int) -> dict | list[tuple]:
-        """Update query parameters, handling both dict and list-of-tuples formats."""
+    def _is_full_page(response: dict[str, Any]) -> bool:
+        """Whether a response is a full page of a paginated endpoint, so more items may follow."""
+        limit = response.get("meta", {}).get("limit")
+        return bool(limit) and len(response.get("items", [])) >= limit
+
+    @staticmethod
+    def _has_param(params: dict | list[tuple], param_key: str) -> bool:
+        """Check whether a query parameter is present, handling both dict and list-of-tuples formats."""
         if isinstance(params, dict):
-            params[param_key] = param_value
+            return param_key in params
+        return any(k == param_key for (k, _) in params)
+
+    @staticmethod
+    def _update_params(params: dict | list[tuple], param_key: str, param_value: str | int) -> dict | list[tuple]:
+        """Return a copy of the query parameters with one key set, handling both dict and list-of-tuples formats."""
+        if isinstance(params, dict):
+            # rebuild dict with copies, so the caller's params are never mutated
+            params = {**params, param_key: param_value}
         else:
             params = [(k, v) for (k, v) in params if k != param_key]
             params.append((param_key, param_value))
