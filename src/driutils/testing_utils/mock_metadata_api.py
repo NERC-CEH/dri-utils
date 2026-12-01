@@ -48,6 +48,10 @@ class MockMetadataAPI:
             match for the equivalent API call to the main metadata api.
 
         """
+        # Pagination state is per request, so don't carry it over from a previous call
+        self.limit = None
+        self.offset = None
+
         if params is None:
             return self.api_data[url]
 

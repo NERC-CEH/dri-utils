@@ -1,4 +1,5 @@
 import json
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -187,4 +188,73 @@ class TestPaginatedAPICall:
         result = api.make_paginated_api_call(self.host_url, page_size=2)
 
         assert result == expected_response
-        assert mock_metadata_api.call_count == 3
+        # The second page is not full, so no third request is needed
+        assert mock_metadata_api.call_count == 2
+
+    @pytest.mark.asyncio
+    def test_pagination_stops_on_empty_page(self, mock_metadata_api: MagicMock, api: MetadataAPIManager) -> None:
+        """Check pagination stops when a page comes back empty."""
+        full_page = {"meta": {"limit": 2}, "items": [{"@id": "a"}, {"@id": "b"}]}
+        empty_page = {"meta": {"limit": 2}, "items": []}
+
+        mock_metadata_api.side_effect = [full_page, empty_page]
+        result = api.make_paginated_api_call(self.host_url, page_size=2)
+
+        assert result == {"meta": {"limit": 2}, "items": [{"@id": "a"}, {"@id": "b"}]}
+        assert mock_metadata_api.call_count == 2
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "params",
+        [None, {"key": "value"}, (("key", "value"),), [("key", "value")]],
+        ids=["none", "dict", "tuple", "list"],
+    )
+    def test_stable_sort_and_limit_sent_on_every_request(
+        self, mock_metadata_api: MagicMock, api: MetadataAPIManager, params: Any
+    ) -> None:
+        """Check every request, including the first, is sorted by @id and uses the page size as its limit."""
+        mock_metadata_api.side_effect = [
+            {"meta": {"limit": 2}, "items": [{"@id": "a"}, {"@id": "b"}]},
+            {"meta": {"limit": 2}, "items": [{"@id": "c"}]},
+        ]
+        api.make_paginated_api_call(self.host_url, params, page_size=2)
+
+        sent_params = [dict(call.kwargs["params"]) for call in mock_metadata_api.call_args_list]
+        assert [(p.get("_sort"), p.get("_limit"), p.get("_offset")) for p in sent_params] == [
+            ("@id", 2, None),
+            ("@id", 2, 2),
+        ]
+        if params is not None:
+            assert all(p["key"] == "value" for p in sent_params)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("params", [{"_sort": "label"}, (("_sort", "label"),)], ids=["dict", "tuple"])
+    def test_caller_sort_is_kept(self, mock_metadata_api: MagicMock, api: MetadataAPIManager, params: Any) -> None:
+        """Check a sort order supplied by the caller is not overridden."""
+        mock_metadata_api.side_effect = [{"meta": {"limit": 2}, "items": []}]
+        api.make_paginated_api_call(self.host_url, params, page_size=2)
+
+        sent = mock_metadata_api.call_args.kwargs["params"]
+        assert [v for k, v in (sent.items() if isinstance(sent, dict) else sent) if k == "_sort"] == ["label"]
+
+    @pytest.mark.asyncio
+    def test_offset_follows_items_returned_when_server_caps_limit(
+        self, mock_metadata_api: MagicMock, api: MetadataAPIManager
+    ) -> None:
+        """Check the offset advances by the number of items returned when the server caps the page size.
+
+        e.g. /id/site has a hard limit of 50, so a request with _limit=500 returns at most 50 items.
+        """
+        all_items = [{"@id": f"site-{i:03d}"} for i in range(7)]
+        server_cap = 3
+
+        def capped_api(url: str, params: list[tuple[str, Any]]) -> dict[str, Any]:
+            offset = dict(params).get("_offset", 0)
+            return {"meta": {"limit": server_cap}, "items": all_items[offset : offset + server_cap]}
+
+        mock_metadata_api.side_effect = capped_api
+        result = api.make_paginated_api_call(self.host_url, params=(("key", "value"),), page_size=500)
+
+        assert result["items"] == all_items
+        offsets = [dict(call.kwargs["params"]).get("_offset") for call in mock_metadata_api.call_args_list]
+        assert offsets == [None, 3, 6]
