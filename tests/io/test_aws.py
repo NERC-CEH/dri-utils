@@ -8,7 +8,7 @@ from botocore.client import BaseClient
 from botocore.exceptions import ClientError
 from mypy_boto3_s3.client import S3Client
 
-from driutils.io.aws import S3Reader, S3Writer
+from driutils.io.aws import S3ObjectNotFoundError, S3Reader, S3Writer
 
 BUCKET_NAME = "test_bucket"
 TEST_KEY = "test_key"
@@ -87,8 +87,10 @@ class TestS3Reader:
         s3_client: S3Client = boto3.client("s3")  # type: ignore
         return s3_client
 
-    def test_error_caught_if_read_fails(self) -> None:
-        """Tests that a ClientError is raised if read fails"""
+    @pytest.mark.parametrize("missing_ok", [True, False])
+    def test_error_caught_if_read_fails(self, missing_ok) -> None:
+        """Tests that a ClientError is raised if read fails for any reason other than file not found. Should ignore
+        missing_ok options."""
         s3_client = self.setup_s3_client()
 
         reader = S3Reader(s3_client)
@@ -99,8 +101,42 @@ class TestS3Reader:
         )
         reader._connection.get_object = MagicMock(side_effect=fake_error)
 
-        with pytest.raises((RuntimeError, ClientError)):
+        with pytest.raises(ClientError) as exc_info:
+            reader.read(self.bucket, self.key, missing_ok=missing_ok)
+
+        assert exc_info.value is fake_error
+        assert not isinstance(exc_info.value, S3ObjectNotFoundError)
+
+    @pytest.mark.parametrize("error_code", ["NoSuchKey", "404"])
+    def test_object_not_found_caught(self, error_code) -> None:
+        """Tests that a S3ObjectNotFoundError is raised if read fails due to file not found"""
+        s3_client = self.setup_s3_client()
+
+        reader = S3Reader(s3_client)
+
+        fake_error = ClientError(
+            operation_name="GetObject",
+            error_response={"Error": {"Code": error_code, "Message": "File not found"}},
+        )
+        reader._connection.get_object = MagicMock(side_effect=fake_error)
+
+        with pytest.raises(S3ObjectNotFoundError):
             reader.read(self.bucket, self.key)
+
+    @pytest.mark.parametrize("error_code", ["NoSuchKey", "404"])
+    def test_object_not_found_not_raised_if_missing_ok(self, error_code) -> None:
+        """Tests that a S3ObjectNotFoundError is not raised if missing_ok set to true and file not found"""
+        s3_client = self.setup_s3_client()
+
+        reader = S3Reader(s3_client)
+
+        fake_error = ClientError(
+            operation_name="GetObject",
+            error_response={"Error": {"Code": error_code, "Message": "File not found"}},
+        )
+        reader._connection.get_object = MagicMock(side_effect=fake_error)
+        result = reader.read(self.bucket, self.key, missing_ok=True)
+        assert result is None
 
     def test_get_request_made(self) -> None:
         """Test that the get request is made to s3 client"""
