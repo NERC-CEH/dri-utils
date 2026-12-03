@@ -1,4 +1,3 @@
-import logging
 import urllib.parse
 
 from botocore.client import BaseClient
@@ -6,8 +5,6 @@ from botocore.exceptions import ClientError
 from mypy_boto3_s3.client import S3Client
 
 from driutils.io.interfaces import ReaderInterface, WriterInterface
-
-logger = logging.getLogger(__name__)
 
 
 class S3Base:
@@ -29,32 +26,38 @@ class S3Base:
         self._connection = s3_client
 
 
+class S3ObjectNotFoundError(ClientError, FileNotFoundError):
+    """Raised when the requested S3 key does not exist."""
+
+
 class S3Reader(S3Base, ReaderInterface):
     """Class for handling file reads using the AWS S3 client"""
 
-    def read(self, bucket_name: str, key: str) -> bytes:
+    def read(self, bucket_name: str, key: str, missing_ok: bool = False) -> bytes | None:
         """
         Retrieves an object from an S3 bucket.
-
-        If any step fails, it logs an error and re-raises the exception.
 
         Args:
             bucket_name: The name of the S3 bucket.
             key: The key (path) of the object within the bucket.
+            missing_ok: If True, return None when the key does not exist instead of raising S3ObjectNotFoundError.
 
         Returns:
-            bytes: raw bytes of the S3 object
+            bytes: raw bytes of the S3 object, or None if file not found and missing_ok=True
 
         Raises:
-            Exception: If there's any error in retrieving or parsing the object.
+            S3ObjectNotFoundError: the key doesn't exist and missing_ok is False.
+            ClientError: any other S3 error.
         """
         try:
             data = self._connection.get_object(Bucket=bucket_name, Key=key)
             return data["Body"].read()
-        except (RuntimeError, ClientError) as e:
-            logger.error(f"Failed to get {key} from {bucket_name}")
-            logger.exception(e)
-            raise e
+        except ClientError as e:
+            if e.response["Error"]["Code"] in ("NoSuchKey", "404"):
+                if missing_ok:
+                    return None
+                raise S3ObjectNotFoundError(e.response, e.operation_name) from e
+            raise
 
 
 class S3Writer(S3Base, WriterInterface):
